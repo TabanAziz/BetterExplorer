@@ -73,7 +73,15 @@ jobs:
             } finally {
               Remove-ItemProperty -LiteralPath $approvalKey -Name BetterExplorerWinE
             }
-            Set-ListenerState '--win-e-logon-upgrade'
+            $null = New-ItemProperty -LiteralPath $approvalKey -Name BetterExplorerWinE -PropertyType Binary -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0))
+            try {
+              Set-ListenerState '--win-e-logon-upgrade'
+              if (-not (Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue)) {
+                throw 'An enabled Startup Apps choice did not migrate to the sign-in task.'
+              }
+            } finally {
+              Remove-ItemProperty -LiteralPath $approvalKey -Name BetterExplorerWinE
+            }
             $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
             if ($task.Settings.Priority -ne 5) { throw 'The shortcut must run at normal priority.' }
             $task.Settings.Priority = 7
@@ -116,6 +124,10 @@ jobs:
               throw 'The sign-in task remained registered after opting out.'
             }
           }
+      - name: Verify default and explicit Windows folder commands
+        if: runner.environment == 'github-hosted'
+        shell: powershell
+        run: ./tools/test-folder-routing.ps1 -Executable target/release/BetterExplorer.exe
       - name: Compare startup and large folder loading
         if: github.ref == 'refs/heads/fix/first-launch-performance'
         shell: powershell

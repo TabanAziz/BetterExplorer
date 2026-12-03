@@ -24,7 +24,8 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Registry::{
             RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
+            REG_SZ,
         },
         Threading::{
             CreateMutexW, OpenProcess, QueryFullProcessImageNameW, ReleaseMutex,
@@ -164,9 +165,7 @@ pub fn cli(arg: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<i32
             StartupState::Other => Err(other_copy()),
         }),
         "--win-e-logon-upgrade" => with_settings_lock(|exe| match startup_state(exe)? {
-            StartupState::Ours if !has_startup_approval_record()? => {
-                win_e_task::ensure_for_update(exe)
-            }
+            StartupState::Ours if startup_allows_migration()? => win_e_task::ensure_for_update(exe),
             StartupState::Other => Err(other_copy()),
             _ => Ok(()),
         }),
@@ -269,30 +268,39 @@ fn open_registration_key(path: &str, access: u32) -> io::Result<Option<RunKey>> 
     }
 }
 
-fn has_startup_approval_record() -> io::Result<bool> {
-    // Preserve any explicit Windows Startup Apps choice on automatic upgrades.
+fn is_enabled_startup_record(value_type: u32, record: &[u8]) -> bool {
+    value_type == REG_BINARY && matches!(record, [2 | 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn startup_allows_migration() -> io::Result<bool> {
+    // Migrate an enabled Run entry and leave disabled or unrecognized records alone.
     let name = wide(RUN_VALUE);
     for path in APPROVAL_KEYS {
         let Some(key) = open_registration_key(path, KEY_QUERY_VALUE)? else {
             continue;
         };
-        let mut size = 0;
+        let mut record = [0u8; 12];
+        let mut size = record.len() as u32;
+        let mut value_type = 0;
         match unsafe {
             RegQueryValueExW(
                 key.0,
                 name.as_ptr(),
                 null(),
-                null_mut(),
-                null_mut(),
+                &mut value_type,
+                record.as_mut_ptr(),
                 &mut size,
             )
         } {
-            ERROR_SUCCESS => return Ok(true),
-            ERROR_FILE_NOT_FOUND => {}
+            ERROR_SUCCESS if !is_enabled_startup_record(value_type, &record[..size as usize]) => {
+                return Ok(false);
+            }
+            ERROR_MORE_DATA => return Ok(false),
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => {}
             error => return Err(io::Error::from_raw_os_error(error as i32)),
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 fn startup_state(exe: &Path) -> io::Result<StartupState> {
@@ -869,6 +877,24 @@ fn run_listener(exe: PathBuf) -> io::Result<()> {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_R;
+
+    #[test]
+    fn migration_accepts_enabled_startup_records_and_preserves_other_choices() {
+        for state in [2, 6] {
+            let mut record = [0; 12];
+            record[0] = state;
+            assert!(is_enabled_startup_record(REG_BINARY, &record));
+            assert!(!is_enabled_startup_record(REG_SZ, &record));
+            assert!(!is_enabled_startup_record(REG_BINARY, &record[..4]));
+            record[4] = 1;
+            assert!(!is_enabled_startup_record(REG_BINARY, &record));
+        }
+        for state in [0, 3, 7, 255] {
+            let mut record = [0; 12];
+            record[0] = state;
+            assert!(!is_enabled_startup_record(REG_BINARY, &record));
+        }
+    }
 
     #[test]
     fn shortcut_uses_a_ready_window_without_starting_a_second_process() {

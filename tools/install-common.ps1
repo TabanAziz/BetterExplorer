@@ -270,14 +270,16 @@ function Clear-OwnedFolderManager {
         }
     }
     foreach ($class in 'Directory', 'Drive') {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$root\$class\shell\BetterExplorer.Open")
-        if ($null -eq $key) { continue }
-        try {
-            if ($key.GetValue('BetterExplorerExecutable') -ceq $Owner) {
-                throw $repairMessage
+        foreach ($verb in 'BetterExplorer.Open', 'open', 'explore') {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$root\$class\shell\$verb")
+            if ($null -eq $key) { continue }
+            try {
+                if ($key.GetValue('BetterExplorerExecutable') -ceq $Owner) {
+                    throw $repairMessage
+                }
+            } finally {
+                $key.Dispose()
             }
-        } finally {
-            $key.Dispose()
         }
     }
 }

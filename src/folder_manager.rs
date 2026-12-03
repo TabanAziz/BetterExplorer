@@ -30,7 +30,9 @@ const LABEL: &str = "Open folder";
 const LEGACY_LABEL: &str = "Open in BetterExplorer";
 const DELEGATE: &str = "DelegateExecute";
 const MULTI_SELECT: &str = "MultiSelectModel";
+const PROGRAMMATIC_ONLY: &str = "ProgrammaticAccessOnly";
 const CLASSES: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
+const EXPLICIT_VERBS: [&str; 2] = ["open", "explore"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -147,6 +149,12 @@ enum Change {
     Upgrade,
 }
 
+enum Undo<'a> {
+    Server,
+    Default(&'a str, &'a Snapshot),
+    Explicit(&'a ExplicitVerb),
+}
+
 impl<'a> Registration<'a> {
     fn new(scope: &'a Scope, owner: &Path) -> io::Result<Self> {
         if !owner.is_absolute() || owner.as_os_str().encode_wide().any(|c| c == b'"' as u16) {
@@ -239,18 +247,46 @@ impl<'a> Registration<'a> {
         })
     }
 
+    fn explicit_verbs(&self, server: &ServerSnapshot) -> io::Result<[[ExplicitVerb; 2]; 2]> {
+        let wanted = self.explicit_values();
+        let snapshot = |key: &str| -> io::Result<_> {
+            Ok([
+                ExplicitVerb::snapshot(key, EXPLICIT_VERBS[0], &wanted, self.scope, server)?,
+                ExplicitVerb::snapshot(key, EXPLICIT_VERBS[1], &wanted, self.scope, server)?,
+            ])
+        };
+        Ok([snapshot(&self.keys[0])?, snapshot(&self.keys[1])?])
+    }
+
+    fn explicit_values(&self) -> [Value; 5] {
+        [
+            self.owner.clone(),
+            Value::text(""),
+            Value::text("Document"),
+            self.command.clone(),
+            self.server.delegate.clone(),
+        ]
+    }
+
     fn status(&self) -> io::Result<Status> {
         let _lock = Lock::acquire()?;
         let states = self.snapshots()?;
         let server = self.server.snapshot(self.scope, &self.owner)?;
+        let explicit = self.explicit_verbs(&server)?;
         let legacy = states.iter().all(|state| state.delegate.is_none());
         let current = server.command.is_some() && states.iter().all(Snapshot::current_command);
         Ok(
-            if server.foreign || states.iter().any(|state| state.foreign) {
+            if server.foreign
+                || states.iter().any(|state| state.foreign)
+                || explicit.iter().flatten().any(|verb| verb.conflict)
+            {
                 Status::Conflict
             } else if states.iter().all(Snapshot::active_command) && (legacy || current) {
                 Status::Active
-            } else if server.owned || states.iter().any(|state| state.owned) {
+            } else if server.owned
+                || states.iter().any(|state| state.owned)
+                || explicit.iter().flatten().any(|verb| verb.owned)
+            {
                 Status::Partial
             } else {
                 Status::Inactive
@@ -262,21 +298,31 @@ impl<'a> Registration<'a> {
         let _lock = Lock::acquire()?;
         let old = self.snapshots()?;
         let server = self.server.snapshot(self.scope, &self.owner)?;
+        let explicit = self.explicit_verbs(&server)?;
+        let explicit_conflict = explicit.iter().flatten().any(|verb| verb.conflict);
         if matches!(operation, Change::Upgrade)
             && (server.foreign
+                || explicit_conflict
                 || !old.iter().all(Snapshot::active_command)
-                || (server.command.is_some() && old.iter().all(Snapshot::current_command)))
+                || (server.command.is_some()
+                    && old.iter().all(Snapshot::current_command)
+                    && !explicit
+                        .iter()
+                        .flatten()
+                        .any(|verb| verb.needs_registration)))
         {
             return Ok(());
         }
         let enabled = !matches!(operation, Change::Disable);
-        if enabled && (server.foreign || old.iter().any(|state| state.foreign)) {
+        if enabled && (server.foreign || explicit_conflict || old.iter().any(|state| state.foreign))
+        {
             return Err(io::Error::other(
                 "Another BetterExplorer copy or an existing shell registration uses this folder command.",
             ));
         }
         if !enabled
-            && ((server.foreign && server.command.as_ref() == Some(&self.server.command))
+            && (explicit_conflict
+                || (server.foreign && server.command.as_ref() == Some(&self.server.command))
                 || old.iter().any(|state| {
                     state.foreign && state.active && state.owner.as_ref() == Some(&self.owner)
                         || server.owned
@@ -288,20 +334,16 @@ impl<'a> Registration<'a> {
                 "The BetterExplorer folder command was changed outside the app and needs to be restored before it can be removed.",
             ));
         }
-        let change_server = enabled || server.owned;
-        if !change_server && !old.iter().any(|state| state.owned) {
-            return Ok(());
-        }
-        let mut tried_server = false;
-        let mut tried_verbs = 0;
+        let mut attempts = Vec::new();
+        let wanted = self.explicit_values().map(Some);
         let mut apply = || -> io::Result<()> {
             if enabled {
-                tried_server = true;
+                attempts.push(Undo::Server);
                 self.server.install(&self.owner)?;
             }
-            for (index, (key, state)) in self.keys.iter().zip(&old).enumerate() {
-                tried_verbs = index + 1;
+            for ((key, state), verbs) in self.keys.iter().zip(&old).zip(&explicit) {
                 if enabled {
+                    attempts.push(Undo::Default(key, state));
                     let previous = if state.owned && state.active {
                         state.previous.clone().unwrap()
                     } else {
@@ -312,12 +354,23 @@ impl<'a> Registration<'a> {
                         Value::backup(state.default.as_ref(), container)
                     };
                     self.install(key, &previous)?;
-                } else if state.owned {
+                }
+                for verb in verbs {
+                    if enabled && verb.needs_registration {
+                        attempts.push(Undo::Explicit(verb));
+                        verb.write(&wanted, true)?;
+                    } else if !enabled && verb.owned {
+                        attempts.push(Undo::Explicit(verb));
+                        verb.write(&[None, None, None, None, None], false)?;
+                    }
+                }
+                if !enabled && state.owned {
+                    attempts.push(Undo::Default(key, state));
                     self.remove(key, state)?;
                 }
             }
-            if !enabled && change_server {
-                tried_server = true;
+            if !enabled && server.owned {
+                attempts.push(Undo::Server);
                 self.server.clear()?;
             }
             Ok(())
@@ -325,16 +378,13 @@ impl<'a> Registration<'a> {
         let result = apply();
         if let Err(error) = result {
             let mut recovery = Ok(());
-            if tried_server && !enabled {
-                recovery = self.server.restore(&server);
-            }
-            for (key, state) in self.keys[..tried_verbs].iter().zip(&old).rev() {
-                if (enabled || state.owned) && !state.foreign {
-                    recovery = recovery.and(state.restore(key));
-                }
-            }
-            if tried_server && enabled {
-                recovery = recovery.and(self.server.restore(&server));
+            for attempt in attempts.into_iter().rev() {
+                let restored = match attempt {
+                    Undo::Server => self.server.restore(&server),
+                    Undo::Default(key, state) => state.restore(key),
+                    Undo::Explicit(verb) => verb.write(&verb.values, verb.has_command_key),
+                };
+                recovery = recovery.and(restored);
             }
             self.notify();
             return Err(match recovery {
@@ -342,7 +392,9 @@ impl<'a> Registration<'a> {
                 Err(recovery) => io::Error::other(format!("{error} Rollback: {recovery}")),
             });
         }
-        self.notify();
+        if !attempts.is_empty() {
+            self.notify();
+        }
         Ok(())
     }
 
@@ -381,6 +433,90 @@ impl<'a> Registration<'a> {
                 )
             }
         }
+    }
+}
+
+struct ExplicitVerb {
+    key: String,
+    command_key: String,
+    values: [Option<Value>; 5],
+    has_command_key: bool,
+    owned: bool,
+    needs_registration: bool,
+    conflict: bool,
+}
+
+impl ExplicitVerb {
+    fn snapshot(
+        shell: &str,
+        name: &str,
+        wanted: &[Value; 5],
+        scope: &Scope,
+        server: &ServerSnapshot,
+    ) -> io::Result<Self> {
+        let key = format!(r"{shell}\{name}");
+        let command_key = format!(r"{key}\command");
+        let values = [
+            read(&key, OWNER)?,
+            read(&key, PROGRAMMATIC_ONLY)?,
+            read(&key, MULTI_SELECT)?,
+            read(&command_key, "")?,
+            read(&command_key, DELEGATE)?,
+        ];
+        let [owner, hidden, multi_select, command, delegate] = &values;
+        let [wanted_owner, _, _, wanted_command, wanted_delegate] = wanted;
+        let verb_counts = counts(&key)?;
+        let command_counts = counts(&command_key)?;
+        let has_command_key = command_counts.is_some();
+        let owned = owner.as_ref() == Some(wanted_owner)
+            && values
+                .iter()
+                .zip(wanted)
+                .all(|(value, wanted)| value.as_ref().is_none_or(|value| value == wanted))
+            && verb_counts
+                == Some((
+                    u32::from(has_command_key),
+                    1 + u32::from(hidden.is_some()) + u32::from(multi_select.is_some()),
+                ))
+            && command_counts.is_none_or(|count| {
+                count
+                    == (
+                        0,
+                        u32::from(command.is_some()) + u32::from(delegate.is_some()),
+                    )
+            });
+        let vacant = verb_counts.is_none()
+            && (scope.testing || counts_in(HKEY_LOCAL_MACHINE, &key)?.is_none());
+        let conflict = !owned
+            && (owner.as_ref() == Some(wanted_owner)
+                || command.as_ref() == Some(wanted_command)
+                || server.owned && delegate.as_ref() == Some(wanted_delegate));
+        let needs_registration = vacant || owned && values.iter().any(Option::is_none);
+        Ok(Self {
+            key,
+            command_key,
+            values,
+            has_command_key,
+            owned,
+            needs_registration,
+            conflict,
+        })
+    }
+
+    fn write(&self, values: &[Option<Value>; 5], has_command_key: bool) -> io::Result<()> {
+        let [owner, hidden, multi_select, command, delegate] = values;
+        // Hide the aliases from Explorer menus. Both use the same site-aware command.
+        write(&self.key, OWNER, owner.as_ref())?;
+        write(&self.key, PROGRAMMATIC_ONLY, hidden.as_ref())?;
+        write(&self.key, MULTI_SELECT, multi_select.as_ref())?;
+        write(&self.command_key, "", command.as_ref())?;
+        write(&self.command_key, DELEGATE, delegate.as_ref())?;
+        if has_command_key {
+            create_for_write(&self.command_key)?;
+        } else {
+            delete_empty_key(&self.command_key)?;
+        }
+        delete_empty_key(&self.key)
     }
 }
 
@@ -862,6 +998,20 @@ mod tests {
         assert_eq!(registration.status()?, Status::Active);
         registration.change(Change::Enable)?;
         assert_eq!(read(directory, "")?, Some(Value::text(VERB)));
+        for key in &registration.keys {
+            for name in ["open", "explore"] {
+                let alias = format!(r"{key}\{name}");
+                assert_eq!(
+                    read(&alias, "ProgrammaticAccessOnly")?,
+                    Some(Value::text(""))
+                );
+                assert_eq!(read(&alias, OWNER)?, Some(registration.owner.clone()));
+                assert_eq!(
+                    read(&format!(r"{alias}\command"), DELEGATE)?,
+                    Some(registration.server.delegate.clone())
+                );
+            }
+        }
 
         let newer = Value::text("OtherDriveManager");
         write(drive, "", Some(&newer))?;
@@ -873,7 +1023,69 @@ mod tests {
         assert_eq!(read(drive, "")?, Some(newer));
         assert_eq!(read(&verb_key(directory), OWNER)?, None);
         assert_eq!(read(&verb_key(drive), OWNER)?, None);
+        for key in &registration.keys {
+            assert_eq!(counts(&format!(r"{key}\open"))?, None);
+            assert_eq!(counts(&format!(r"{key}\explore"))?, None);
+        }
         assert_eq!(registration.status()?, Status::Inactive);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_current_custom_verbs_and_preserves_a_foreign_explicit_verb() -> io::Result<()> {
+        let test_root = tempfile::tempdir()?;
+        let scope = TestScope::new(test_root.path())?;
+        let registration =
+            Registration::new(&scope.0, &test_root.path().join("BetterExplorer.exe"))?;
+        let [directory, drive] = &registration.keys;
+        let other_handler = format!(r"{directory}\open\command");
+        let other_command = Value::text(r#""C:\Other.exe" "%1""#);
+        write(&other_handler, "", Some(&other_command))?;
+        registration.server.install(&registration.owner)?;
+        for key in &registration.keys {
+            let backup = Value::backup(read(key, "")?.as_ref(), Container::read(key)?);
+            registration.install(key, &backup)?;
+        }
+        assert_eq!(registration.status()?, Status::Active);
+
+        registration.change(Change::Upgrade)?;
+        registration.change(Change::Upgrade)?;
+        assert_eq!(read(&other_handler, "")?, Some(other_command.clone()));
+        assert_eq!(read(&format!(r"{directory}\open"), OWNER)?, None);
+        for (key, verb) in [(directory, "explore"), (drive, "open"), (drive, "explore")] {
+            assert_eq!(
+                read(&format!(r"{key}\{verb}\command"), DELEGATE)?,
+                Some(registration.server.delegate.clone())
+            );
+        }
+
+        registration.change(Change::Disable)?;
+        assert_eq!(read(&other_handler, "")?, Some(other_command));
+        assert_eq!(counts(drive)?, None);
+        assert_eq!(registration.status()?, Status::Inactive);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_a_modified_explicit_verb_that_still_uses_our_server() -> io::Result<()> {
+        let test_root = tempfile::tempdir()?;
+        let scope = TestScope::new(test_root.path())?;
+        let registration =
+            Registration::new(&scope.0, &test_root.path().join("BetterExplorer.exe"))?;
+        registration.change(Change::Enable)?;
+        let alias = format!(r"{}\explore", registration.keys[0]);
+        let extra = Value::text("Other configuration");
+        write(&alias, "Extra", Some(&extra))?;
+
+        assert_eq!(registration.status()?, Status::Conflict);
+        assert!(registration.change(Change::Disable).is_err());
+        assert_eq!(read(&alias, "Extra")?, Some(extra));
+        assert_eq!(
+            read(&registration.server.command_key, "")?,
+            Some(registration.server.command.clone())
+        );
+        write(&alias, "Extra", None)?;
+        registration.change(Change::Disable)?;
         Ok(())
     }
 

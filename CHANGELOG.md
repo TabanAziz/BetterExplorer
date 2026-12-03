@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12
+
+- Upgrade enabled Win+E Startup Apps entries to the immediate, normal-priority sign-in task automatically. Preserve disabled entries.
+- Route default, Open, and Explore shell commands for folders and drives to BetterExplorer when it is the default folder manager.
+
 ## 0.1.11
 
 - Run the optional Win+E logon helper and its foreground launch at normal priority instead of inheriting background priority.
