@@ -21,13 +21,9 @@ $ErrorActionPreference = 'Stop'
 $install = {
     if (Test-Path -LiteralPath $paths.Programs) { Assert-PlainDirectory $paths.Programs }
 
-    $previous = $null
+    $previous = Read-InstalledPayload $paths.Application
     $shortcutHash = $null
-    if (Test-Path -LiteralPath $paths.Application) {
-        $previous = Read-PayloadManifest -Directory $paths.Application -Name $script:BetterExplorerInstallManifest
-        $managed = $script:BetterExplorerPayload + $script:BetterExplorerInstallManifest
-        $unmanaged = @(Get-ChildItem -LiteralPath $paths.Application -Force | Where-Object Name -notin $managed)
-        if ($unmanaged.Count -gt 0) { throw "The installation folder contains additional files. Keep them elsewhere before updating $($paths.Application)." }
+    if ($previous) {
         $shortcutHash = Get-InstalledShortcutHash $paths.Shortcut $previous.shortcut_sha256
     }
 
@@ -52,9 +48,10 @@ $install = {
     $id = [guid]::NewGuid().ToString('N')
     $stage = Join-Path $paths.Programs ".BetterExplorer-new-$id"
     $backup = Join-Path $paths.Programs ".BetterExplorer-old-$id"
+    $record = $script:BetterExplorerInstallManifest
     $shortcutStage = $null
-    $oldMoved = $false
-    $newMoved = $false
+    $retired = [Collections.Generic.List[string]]::new()
+    $deployed = [Collections.Generic.List[string]]::new()
     $shortcutMoved = $false
     $winEPauseAttempted = $false
     $winEChangeAttempted = $false
@@ -90,18 +87,50 @@ $install = {
             win_e_cli = 1
             folder_manager_cli = 1
         }
-        Write-PayloadManifest $manifest (Join-Path $stage $script:BetterExplorerInstallManifest)
+        $pending = [ordered] @{
+            product = $manifest.product
+            schema = $manifest.schema
+            version = if ($previous) { $previous.version } else { $manifest.version }
+            files = if ($previous) { $previous.files } else { $manifest.files }
+            pending_files = $bundle.files
+            shortcut_sha256 = $shortcutHash
+            win_e_cli = $manifest.win_e_cli
+            folder_manager_cli = $manifest.folder_manager_cli
+        }
+        $stagedRecord = Join-Path $stage $record
+        $installedRecord = Join-Path $paths.Application $record
+        Write-PayloadManifest $pending $stagedRecord
 
         if ($previousWinE.Enabled -and $previousWinE.CanControl) {
             $winEPauseAttempted = $true
             $null = Invoke-WinEControl $executable '--win-e-pause'
         }
+        $null = [IO.Directory]::CreateDirectory($paths.Application)
+        Assert-PlainDirectory $paths.Application
+        $null = New-Item -ItemType Directory -Path $backup
+        # Record both sets of hashes before replacing files so a later Setup can resume.
         if ($previous) {
-            [IO.Directory]::Move($paths.Application, $backup)
-            $oldMoved = $true
+            [IO.File]::Replace($stagedRecord, $installedRecord, (Join-Path $backup $record))
+            $retired.Add($record)
+        } else {
+            [IO.File]::Move($stagedRecord, $installedRecord)
         }
-        [IO.Directory]::Move($stage, $paths.Application)
-        $newMoved = $true
+        $deployed.Add($record)
+
+        # A process can hold the folder as its working directory during the update.
+        foreach ($name in $script:BetterExplorerPayload) {
+            $target = Join-Path $paths.Application $name
+            if (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue) {
+                if (-not $previous) { throw "A file appeared at $target while Setup was running. Run Setup again." }
+                if ((Get-OwnedFileHash $target) -cne $previous.files.PSObject.Properties[$name].Value) {
+                    throw "$target changed while Setup was running. Run Setup again."
+                }
+                [IO.File]::Move($target, (Join-Path $backup $name))
+                $retired.Add($name)
+            }
+            [IO.File]::Move((Join-Path $stage $name), $target)
+            $deployed.Add($name)
+        }
         if (-not $TestRoot -and ($enableWinE -or $previousWinE.Enabled)) {
             $command = if (-not $enableWinE) { '--win-e-off' }
                 elseif ($winEPauseAttempted -and -not $WinE) { '--win-e-resume' }
@@ -113,6 +142,7 @@ $install = {
             [IO.File]::Move($shortcutStage, $paths.Shortcut)
             $shortcutMoved = $true
         }
+        Write-PayloadManifest $manifest $stagedRecord
         if ($FolderManager -or $previous) {
             $command = switch ($FolderManager) {
                 'BetterExplorer' { '--folder-manager-on' }
@@ -120,6 +150,11 @@ $install = {
                 default { '--folder-manager-upgrade' }
             }
             $null = Invoke-FolderManagerControl $executable $executable $command $lockRoot
+        }
+        try {
+            [IO.File]::Replace($stagedRecord, $installedRecord, [System.Management.Automation.Language.NullString]::Value)
+        } catch {
+            Write-Warning "The files are installed, but Setup could not finalize its file record. Run Setup again to finish. $($_.Exception.Message)"
         }
         $completed = $true
     } catch {
@@ -136,11 +171,35 @@ $install = {
             if ($shortcutMoved -and (Get-InstalledShortcutHash $paths.Shortcut $shortcutHash)) {
                 [IO.File]::Delete($paths.Shortcut)
             }
-            if ($newMoved) { [IO.Directory]::Move($paths.Application, $stage) }
-            if ($oldMoved) { [IO.Directory]::Move($backup, $paths.Application) }
         } catch {
             $cleanupStage = $false
-            Write-Warning "Rollback left files in $stage or $backup. $($_.Exception.Message)"
+            Write-Warning "Could not restore the shortcut. $($_.Exception.Message)"
+        }
+        $payloadRestored = $true
+        foreach ($name in $script:BetterExplorerPayload) {
+            try {
+                $target = Join-Path $paths.Application $name
+                $oldFile = Join-Path $backup $name
+                if ($deployed.Contains($name)) { [IO.File]::Move($target, (Join-Path $stage $name)) }
+                if ($retired.Contains($name)) { [IO.File]::Move($oldFile, $target) }
+            } catch {
+                $payloadRestored = $false
+                $cleanupStage = $false
+                Write-Warning "Could not restore $name. Backup files remain in $backup. $($_.Exception.Message)"
+            }
+        }
+        # Keep the pending record if the payload is still a mixture of both releases.
+        if ($payloadRestored -and $deployed.Contains($record)) {
+            try {
+                if ($retired.Contains($record)) {
+                    [IO.File]::Replace((Join-Path $backup $record), $installedRecord, [System.Management.Automation.Language.NullString]::Value)
+                } else {
+                    [IO.File]::Delete($installedRecord)
+                }
+            } catch {
+                $cleanupStage = $false
+                Write-Warning "Could not restore the installation record. Backup files remain in $backup. $($_.Exception.Message)"
+            }
         }
         if ($previousWinE.Enabled -and ($winEPauseAttempted -or $winEChangeAttempted)) {
             try {
@@ -152,7 +211,7 @@ $install = {
         throw $failure
     } finally {
         if ($cleanupStage) { Remove-PayloadStage $stage }
-        if ($completed -and $oldMoved) { Remove-PayloadStage $backup }
+        if ($completed -or $cleanupStage) { Remove-PayloadStage $backup }
         if ($shortcutStage -and [IO.File]::Exists($shortcutStage)) { [IO.File]::Delete($shortcutStage) }
     }
 
@@ -173,19 +232,19 @@ $bundle = Read-PayloadManifest -Directory $PSScriptRoot -Name 'bundle-manifest.j
 $lockRoot = if ($TestRoot) { $paths.Programs }
 
 if ($QueryOptions) {
-    $installedExecutable = Join-Path $paths.Application 'BetterExplorer.exe'
-    $bundleExecutable = Join-Path $PSScriptRoot 'BetterExplorer.exe'
-    $installed = if (Test-Path -LiteralPath $paths.Application) {
-        Read-PayloadManifest -Directory $paths.Application -Name $script:BetterExplorerInstallManifest
+    Invoke-InstallLock -TestRoot $lockRoot -Action {
+        $installedExecutable = Join-Path $paths.Application 'BetterExplorer.exe'
+        $bundleExecutable = Join-Path $PSScriptRoot 'BetterExplorer.exe'
+        $installed = Read-InstalledPayload $paths.Application
+        $winEState = if (-not $TestRoot -and (Test-OtherWinERegistration $installedExecutable)) { 'other' }
+            elseif ((Get-InstalledWinEState $installedExecutable $installed $TestRoot).Enabled) { 'enabled' }
+            else { 'available' }
+        $folderState = Invoke-FolderManagerControl $bundleExecutable $installedExecutable '--folder-manager-state' $lockRoot
+        $shortcutState = if ($installed -and (Get-InstalledShortcutHash $paths.Shortcut $installed.shortcut_sha256)) { 'installed' }
+            elseif (Test-Path -LiteralPath $paths.Shortcut) { 'other' }
+            else { 'available' }
+        Write-Output $winEState, $folderState, $shortcutState
     }
-    $winEState = if (-not $TestRoot -and (Test-OtherWinERegistration $installedExecutable)) { 'other' }
-        elseif ((Get-InstalledWinEState $installedExecutable $installed $TestRoot).Enabled) { 'enabled' }
-        else { 'available' }
-    $folderState = Invoke-FolderManagerControl $bundleExecutable $installedExecutable '--folder-manager-state' $lockRoot
-    $shortcutState = if ($installed -and (Get-InstalledShortcutHash $paths.Shortcut $installed.shortcut_sha256)) { 'installed' }
-        elseif (Test-Path -LiteralPath $paths.Shortcut) { 'other' }
-        else { 'available' }
-    Write-Output $winEState, $folderState, $shortcutState
     return
 }
 

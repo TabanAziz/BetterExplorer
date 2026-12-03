@@ -81,7 +81,7 @@ function Invoke-InstallLock {
 }
 
 function Read-PayloadManifest {
-    param([string] $Directory, [string] $Name, [switch] $AllowMissingFiles)
+    param([string] $Directory, [string] $Name, [switch] $AllowMissingFiles, [switch] $AllowPending)
 
     Assert-PlainDirectory $Directory
     $path = Join-Path $Directory $Name
@@ -93,16 +93,31 @@ function Read-PayloadManifest {
         @($manifest.files.PSObject.Properties).Count -ne $script:BetterExplorerPayload.Count) {
         throw "Invalid BetterExplorer file manifest at $path."
     }
+    $pending = $manifest.PSObject.Properties['pending_files']
+    if ($pending -and (-not $AllowPending -or
+        @($pending.Value.PSObject.Properties).Count -ne $script:BetterExplorerPayload.Count)) {
+        throw "Invalid pending BetterExplorer file manifest at $path."
+    }
     foreach ($fileName in $script:BetterExplorerPayload) {
         $record = $manifest.files.PSObject.Properties[$fileName]
         if ($null -eq $record -or $record.Value -cnotmatch '^[a-f0-9]{64}$') {
             throw "Invalid checksum for $fileName in $path."
         }
+        $next = if ($pending) {
+            $candidate = $pending.Value.PSObject.Properties[$fileName]
+            if ($null -eq $candidate -or $candidate.Value -cnotmatch '^[a-f0-9]{64}$') {
+                throw "Invalid pending checksum for $fileName in $path."
+            }
+            $candidate.Value
+        }
         $file = Join-Path $Directory $fileName
         if ($AllowMissingFiles -and -not (Test-Path -LiteralPath $file)) { continue }
-        if ((Get-OwnedFileHash $file) -cne $record.Value) {
+        $actual = Get-OwnedFileHash $file
+        if ($actual -cne $record.Value -and $actual -cne $next) {
             throw "Checksum mismatch for $file. The file may have changed since it was packaged or installed."
         }
+        # A retry starts from whichever verified version of the file reached its destination.
+        $record.Value = $actual
     }
     $manifest
 }
@@ -112,6 +127,24 @@ function Write-PayloadManifest {
 
     $json = $Manifest | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText($Path, $json + [Environment]::NewLine)
+}
+
+function Read-InstalledPayload {
+    param([string] $Directory)
+
+    if (-not (Get-Item -LiteralPath $Directory -Force -ErrorAction SilentlyContinue)) { return }
+    Assert-PlainDirectory $Directory
+    $record = Join-Path $Directory $script:BetterExplorerInstallManifest
+    if (Get-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue) {
+        Read-PayloadManifest -Directory $Directory -Name $script:BetterExplorerInstallManifest -AllowMissingFiles -AllowPending
+        return
+    }
+    foreach ($name in $script:BetterExplorerPayload) {
+        $file = Join-Path $Directory $name
+        if (Get-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue) {
+            throw "Setup cannot replace $file because this folder has no BetterExplorer installation record. Move the existing copy to another folder and run Setup again."
+        }
+    }
 }
 
 function Get-InstalledShortcutHash {

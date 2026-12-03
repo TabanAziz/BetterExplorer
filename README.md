@@ -54,7 +54,7 @@ The executable is **1.79 MiB**. One 30-second idle sample recorded 0 ms of app C
 
 BetterExplorer is a preview for **Windows 11 x64**. Download the Setup EXE or portable ZIP from the [latest release](https://github.com/TabanAziz/BetterExplorer/releases/latest). The release includes SHA-256 checksums. The executables are unsigned.
 
-- **Setup EXE** installs BetterExplorer for your Windows account. Choose whether to use Win+E and folder integration, and whether to create a Start menu shortcut. Run the new Setup EXE to update. To uninstall, open **Settings > Apps > Installed apps** and select BetterExplorer.
+- **Setup EXE** installs BetterExplorer for your Windows account. Choose whether to use Win+E and folder integration, and whether to create a Start menu shortcut. Run the new Setup EXE over your existing installation to update in place. Setup keeps additional files in the installation folder. To uninstall, open **Settings > Apps > Installed apps** and select BetterExplorer.
 - **Portable ZIP** can be extracted to a folder of your choice. Open `BetterExplorer.exe` to start.
 
 Open **Settings** or press **Ctrl+,** to choose what **Win+E** opens. Selecting BetterExplorer starts a small helper for your Windows session and registers a per-user Windows sign-in task. The Startup Apps entry also works as a fallback. Win+E brings an open, responsive BetterExplorer window from the same installation forward when possible. Use Ctrl+N to open a separate window. When updating a portable copy, select **BetterExplorer** again to register the task. Choose **File Explorer** in Settings before moving or removing a portable copy that manages the shortcut.

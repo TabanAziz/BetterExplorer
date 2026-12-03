@@ -31,6 +31,9 @@ jobs:
         run: cargo +stable test --locked
       - name: Release build
         run: cargo +stable build --release --locked
+      - name: Verify setup upgrades and rollback
+        shell: powershell
+        run: ./tools/test-setup-upgrade.ps1 -Executable target/release/BetterExplorer.exe
       - name: Verify Win+E sign-in task and app recovery
         if: runner.environment == 'github-hosted'
         shell: powershell

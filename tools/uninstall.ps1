@@ -25,7 +25,7 @@ Invoke-InstallLock -TestRoot $lockRoot -Action {
         return
     }
     Assert-PlainDirectory $paths.Programs
-    $manifest = Read-PayloadManifest -Directory $paths.Application -Name $script:BetterExplorerInstallManifest -AllowMissingFiles
+    $manifest = Read-PayloadManifest -Directory $paths.Application -Name $script:BetterExplorerInstallManifest -AllowMissingFiles -AllowPending
     $shortcutHash = Get-InstalledShortcutHash $paths.Shortcut $manifest.shortcut_sha256
     $previousWinE = Get-InstalledWinEState $executable $manifest $TestRoot
 

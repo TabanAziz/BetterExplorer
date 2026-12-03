@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.13
+
+- Update program files in place so Setup can run while another process uses the installation folder. Keep extra files, restore missing bundled files, and retry interrupted updates.
+
 ## 0.1.12
 
 - Upgrade enabled Win+E Startup Apps entries to the immediate, normal-priority sign-in task automatically. Preserve disabled entries.
